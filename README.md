@@ -38,6 +38,8 @@ surveyhub-mcp
 
 服务仅支持 MCP `2026-07-28`（stdio）；客户端通过 `server/discover` 建立连接。发送传统 `initialize`（含 2024-11-05 至 2025-11-25）会收到 JSON-RPC `-32022`，`data` 为 `{"supported":["2026-07-28"],"requested":"<客户端版本>"}`；被拒绝的连接需要重启客户端进程后重新连接。
 
+仍只支持 `initialize` 握手的客户端，可在 MCP 配置中设置 `SURVEYHUB_ALLOW_LEGACY_INITIALIZE=1` 显式启用兼容模式：服务端放行握手，由 SDK 按客户端请求协商 2024-11-05 至 2025-11-25 的 legacy 版本，工具目录与响应契约不变。该开关默认关闭，不设置时行为与上文一致。
+
 MCP 客户端配置：
 
 ```json
@@ -365,7 +367,7 @@ Hunter 下载默认 `overwrite=false`，目标已存在时在请求前返回 `fi
 src/
   surveyhub_mcp/
     server.py             # 聚合 MCP 入口
-    protocol.py           # 协议策略：仅服务 2026-07-28，拒绝 initialize
+    protocol.py           # 协议策略：默认仅服务 2026-07-28；SURVEYHUB_ALLOW_LEGACY_INITIALIZE=1 放开 legacy initialize
     fofa.py               # FOFA 工具
     quake.py              # Quake 工具
     zoomeye.py            # ZoomEye 工具

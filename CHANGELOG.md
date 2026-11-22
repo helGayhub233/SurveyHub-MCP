@@ -2,6 +2,17 @@
 
 All notable changes to SurveyHub-MCP will be documented in this file.
 
+## [1.22.0.post1] - 2026-11-22
+
+### Changed
+
+- Rebuild the 1.22.0 artifacts without the internal review documents `docs/mcp-tool-checklist.md` and `docs/audit-example-com-2026-11-21.md`, which are now local-only. No runtime or API changes; this release supersedes the yanked 1.22.0 upload.
+
+### Verification
+
+- `unittest discover -s tests`: 94 tests pass.
+- `scripts/test_release_1_22.py`: 20 tests pass.
+
 ## [1.22.0] - 2026-11-22
 
 ### Breaking
