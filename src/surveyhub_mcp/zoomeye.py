@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -27,8 +28,16 @@ from .common import (
 from .reference import register_reference_resources
 
 ZOOMEYE_BASE_URL = "https://api.zoomeye.org"
+ZOOMEYE_API_BASE_URLS = frozenset({ZOOMEYE_BASE_URL, "https://api.zoomeye.ai"})
 ZOOMEYE_KEY_URL = "https://www.zoomeye.org -> Profile -> API Key"
-ZOOMEYE_DEFAULT_FIELDS = "ip,port,domain,url,hostname,ssl.jarm,ssl.ja3s,update_time"
+ZOOMEYE_DEFAULT_FIELDS = "ip,port,domain,url,hostname,ssl.jarm,ssl.ja3s,iconhash_md5,update_time"
+ZOOMEYE_KNOWN_FIELDS = (
+    "ip,domain,url,ssl.jarm,ssl.ja3s,iconhash_md5,robots_md5,security_md5,hostname,os,port,"
+    "service,title,version,device,rdns,product,header,header_hash,banner,body,body_hash,"
+    "update_time,header.server.name,continent.name,country.name,province.name,city.name,"
+    "isp.name,organization.name,zipcode,idc,lon,lat,asn,protocol,honeypot,ssl,"
+    "primary_industry,sub_industry,rank"
+)
 ZOOMEYE_FACETS = "country, subdivisions, city, product, service, device, os, port"
 ZOOMEYE_RATE_LIMITER = AsyncRateLimiter(
     1.0, namespace="zoomeye-account", identity_provider=lambda: _zoomeye_key(),
@@ -37,6 +46,20 @@ ZOOMEYE_RATE_LIMITER = AsyncRateLimiter(
 
 def _zoomeye_key() -> str | None:
     return platform_key("ZOOMEYE_API_KEY")
+
+
+def _zoomeye_base_url() -> str | None:
+    """Only allow the provider's regional endpoints to receive the API key."""
+    configured = os.getenv("CN_ZOOMEYE_API_BASE_URL", "").strip().rstrip("/") or ZOOMEYE_BASE_URL
+    return configured if configured in ZOOMEYE_API_BASE_URLS else None
+
+
+def _invalid_base_url() -> dict[str, Any]:
+    return error_payload(
+        platform="ZoomEye",
+        error_type="validation_error",
+        message="CN_ZOOMEYE_API_BASE_URL must be https://api.zoomeye.org or https://api.zoomeye.ai; choose the region matching the API key.",
+    )
 
 
 def _missing_key() -> dict[str, Any]:
@@ -59,16 +82,24 @@ async def get_zoomeye_user_info() -> dict[str, Any]:
     """Call ZoomEye v2 user information API."""
     if not _zoomeye_key():
         return _missing_key()
+    base_url = _zoomeye_base_url()
+    if not base_url:
+        return _invalid_base_url()
 
-    return await request_json(
+    result = await request_json(
         platform="ZoomEye",
         method="POST",
-        url=f"{ZOOMEYE_BASE_URL}/v2/userinfo",
+        url=f"{base_url}/v2/userinfo",
         rate_limiter=ZOOMEYE_RATE_LIMITER,
         headers=_headers(),
         auth_hint="Authentication failed. Check ZOOMEYE_API_KEY.",
         forbidden_hint="Access forbidden. Your ZoomEye paid account may not have sufficient permissions.",
     )
+    if result.get("ok"):
+        from .account_profile import profile_from_info
+
+        result = enrich_payload(result, meta={"account_profile": profile_from_info("ZoomEye", result)})
+    return result
 
 
 async def search_zoomeye_assets(
@@ -77,8 +108,8 @@ async def search_zoomeye_assets(
     qbase64: str | None = None,
     page: int = 1,
     pagesize: int = 10,
-    fields: str = ZOOMEYE_DEFAULT_FIELDS,
-    sub_type: Literal["v4", "v6", "web"] = "v4",
+    fields: str | None = None,
+    sub_type: Literal["v4", "v6", "web", "all"] = "all",
     facets: str | None = None,
     ignore_cache: bool = False,
     retry_mode: str = "safe_only",
@@ -87,6 +118,9 @@ async def search_zoomeye_assets(
     """Call the paid ZoomEye v2 asset search API."""
     if not _zoomeye_key():
         return _missing_key()
+    base_url = _zoomeye_base_url()
+    if not base_url:
+        return _invalid_base_url()
 
     if (query is None) == (qbase64 is None):
         return error_payload(
@@ -107,7 +141,7 @@ async def search_zoomeye_assets(
 
     payload: dict[str, object] = {
         "qbase64": qbase64,
-        "fields": fields,
+        "fields": ZOOMEYE_DEFAULT_FIELDS if fields is None else fields,
         "sub_type": sub_type,
         "page": page,
         "pagesize": pagesize,
@@ -119,13 +153,14 @@ async def search_zoomeye_assets(
     result = await request_json(
         platform="ZoomEye",
         method="POST",
-        url=f"{ZOOMEYE_BASE_URL}/v2/search",
+        url=f"{base_url}/v2/search",
         rate_limiter=ZOOMEYE_RATE_LIMITER,
         retry_non_idempotent=True,
         headers=_headers(json=True),
         json=payload,
         retry_mode=retry_mode,
         metered_request=True,
+        auto_fields=fields is None,
         force_retry=force_retry,
         auth_hint="Authentication failed. Check ZOOMEYE_API_KEY.",
         forbidden_hint="Access forbidden. This ZoomEye v2 endpoint requires sufficient paid account permissions and points.",
@@ -159,15 +194,16 @@ def register_zoomeye_tools(server: MCPServer) -> None:
             "Search ZoomEye v2 assets using a paid account. Provide a raw query for "
             "automatic Base64 encoding, or qbase64 when it is already encoded; do not "
             "provide both. Free and legacy APIs are unsupported. This read-only remote "
-            "request requires CN_ZOOMEYE_API_KEY and consumes ZoomEye points. ZoomEye "
+            "request requires CN_ZOOMEYE_API_KEY and consumes ZoomEye points. The regional "
+            "API base is selected with CN_ZOOMEYE_API_BASE_URL; keys are region-specific. ZoomEye "
             "correlation pivots use domain=, ip=, icp.number=, icp.name=, iconhash= "
             "(MD5 or MMH3), and ssl.cert.* fields; when remaining points are unknown in "
             "a multi-source scan, call zoomeye_user_info first. safe_only "
             "never repeats a read/write timeout; force_retry accepts possible duplicate "
             "point use. Each call returns one bounded page (maximum 1000 records); "
-            "request later pages explicitly. Defaults include all-user hostname and "
-            "SSL JARM/JA3S pivot fields; iconhash_md5 is available to request for "
-            "Professional+ accounts but is not enabled by default. Local account pacing "
+            "request later pages explicitly. Account-aware defaults include iconhash_md5 "
+            "for confirmed Professional+ plans; otherwise explicit fields remain available "
+            "for provider validation. Local account pacing "
             "is one call per second; this is an MCP safeguard, not an upstream rate guarantee."
         ),
         annotations=METERED_READ_ONLY_REMOTE_TOOL,
@@ -196,13 +232,13 @@ def register_zoomeye_tools(server: MCPServer) -> None:
             Field(ge=1, le=1000, description="Results per page, capped at 1000 per MCP call (provider maximum is higher)."),
         ] = 10,
         fields: Annotated[
-            str,
-            Field(description="Comma-separated return fields, for example ip,port,domain,update_time."),
-        ] = ZOOMEYE_DEFAULT_FIELDS,
+            str | None,
+            Field(description="Comma-separated return fields; omit for account-aware defaults."),
+        ] = None,
         sub_type: Annotated[
-            Literal["v4", "v6", "web"],
-            Field(description="Asset data type: v4, v6, or web."),
-        ] = "v4",
+            Literal["v4", "v6", "web", "all"],
+            Field(description="Asset data type: v4, v6, web, or all (default)."),
+        ] = "all",
         facets: Annotated[
             str | None,
             Field(description=f"Comma-separated facet fields. Supported values: {ZOOMEYE_FACETS}."),

@@ -38,7 +38,7 @@ HUNTER_ENTERPRISE_FIELDS = (
     "ip,port,domain,ip_tag,url,web_title,is_risk_protocol,protocol,"
     "base_protocol,status_code,os,company,number,icp_exception,country,"
     "province,city,is_web,isp,as_org,cert_sha256,ssl_certificate,"
-    "component,asset_tag,updated_at,header,header_server,banner,whois,body,vul_list"
+    "component,asset_tag,updated_at,header,header_server,banner,whois,body,vul_list,ip_type,cname_target,mx_target"
 )
 
 HE_RATE_LIMITER = AsyncRateLimiter(
@@ -97,7 +97,7 @@ def _add_optional_params(
     status_code: str | None = None,
     fields: str | None = None,
     search_type: str | None = None,
-    assets_limit: int | None = 100,
+    assets_limit: int | None = None,
 ) -> dict[str, str | int]:
     optional: dict[str, str | int | None] = {
         "start_time": start_time,
@@ -122,7 +122,7 @@ async def search_hunter_enterprise(
     fields: str | None = None,
     start_time: str | None = None,
     end_time: str | None = None,
-    exact_search: bool = True,
+    exact_search: bool = False,
     retry_mode: str = "safe_only",
     force_retry: bool = False,
 ) -> dict[str, Any]:
@@ -174,7 +174,7 @@ async def create_hunter_enterprise_batch_task(
     search_type: Literal["all", "ip", "domain", "company"] = "all",
     assets_limit: int | None = 100,
     max_input_rows: int = 100,
-    exact_search: bool = True,
+    exact_search: bool = False,
     force_retry: bool = False,
 ) -> dict[str, Any]:
     """Create a Hunter enterprise batch search task."""
@@ -323,7 +323,7 @@ async def get_hunter_enterprise_user_info() -> dict[str, Any]:
     if not _hunter_key():
         return _missing_key(recommended_tool="hunter_personal_user_info")
 
-    return await request_json(
+    result = await request_json(
         platform="Hunter Enterprise",
         method="GET",
         url=f"{HUNTER_BASE_URL}/openApi/userInfo",
@@ -333,6 +333,11 @@ async def get_hunter_enterprise_user_info() -> dict[str, Any]:
         auth_hint="Authentication failed. Check CN_HUNTER_ENTERPRISE_KEY or CN_HUNTER_KEY.",
         forbidden_hint="Access forbidden. Your Hunter enterprise account may not have sufficient permissions or credits.",
     )
+    if result.get("ok"):
+        from .account_profile import profile_from_info
+
+        result = enrich_payload(result, meta={"account_profile": profile_from_info("Hunter Enterprise", result)})
+    return result
 
 
 def register_hunter_enterprise_tools(server: MCPServer) -> None:
@@ -346,8 +351,9 @@ def register_hunter_enterprise_tools(server: MCPServer) -> None:
             "enterprise-only whois, body, and vulnerability fields. Use this when "
             "CN_HUNTER_ENTERPRISE_KEY or shared CN_HUNTER_KEY is configured; use "
             "hunter_personal_search for CN_HUNTER_PERSONAL_KEY. The read-only request "
-            "consumes quota, runs at most once per second, and uses exact matching by "
-            "default. Hunter correlation pivots use domain, ip, icp.number, icp.name, "
+            "consumes quota, runs at most once per second, and preserves the native query "
+            "by default. Use domain.suffix= for a root domain and its subdomains; domain= "
+            "is a contains search. Hunter correlation pivots use domain, ip, icp.number, icp.name, "
             "cert.sha-256, web.icon, and web.similar_icon (text fields keep = contains semantics); "
             "when remaining quota is unknown in a multi-source scan, call "
             "hunter_enterprise_user_info first. safe_only avoids replaying uncertain "
@@ -367,8 +373,8 @@ def register_hunter_enterprise_tools(server: MCPServer) -> None:
         end_time: Annotated[str | None, Field(description="End date in YYYY-MM-DD.")] = None,
         exact_search: Annotated[
             bool,
-            Field(description='Convert field="value" contains comparisons to field=="value" exact comparisons. Set false to preserve native contains matching.'),
-        ] = True,
+            Field(description='Set true to convert eligible field="value" comparisons to exact field=="value" comparisons. The default false preserves the native query.'),
+        ] = False,
         retry_mode: Annotated[str, Field(pattern="^(never|safe_only|aggressive)$", description="Retry policy. safe_only retries only failures known to occur before sending; aggressive may consume quota twice.")] = "safe_only",
         force_retry: Annotated[bool, Field(description="Repeat a recently indeterminate identical request despite possible duplicate quota use.")] = False,
     ) -> StructuredToolResult:
@@ -416,8 +422,8 @@ def register_hunter_enterprise_tools(server: MCPServer) -> None:
         max_input_rows: Annotated[int, Field(ge=1, le=10000, description="Maximum CSV input rows accepted; defaults to 100 and may be raised only when the user explicitly requests a larger batch.")] = 100,
         exact_search: Annotated[
             bool,
-            Field(description='For query mode, convert field="value" contains comparisons to field=="value" exact comparisons. Set false for native contains matching.'),
-        ] = True,
+            Field(description='For query mode, set true to convert eligible field="value" comparisons to exact matching. The default false preserves the native query.'),
+        ] = False,
         force_retry: Annotated[bool, Field(description="Accept possible duplicate task creation and quota use when replaying a suppressed request.")] = False,
     ) -> StructuredToolResult:
         return mcp_tool_result(await create_hunter_enterprise_batch_task(

@@ -2,7 +2,9 @@
 
 本地全部端点按相同凭证共享 SQLite 节流，间隔为 `1 秒/次`；两个 Hunter 版本使用同一 Key 时也共享账号桶，协调范围限同机、同用户且共用状态目录的进程。该间隔是本项目的本地保护值，不是上游官方速率声明：上游文档只按积分口径计费，未声明请求频率上限，HTTP/业务码 429 才是真实限速反馈。语法搜索及批次创建接入按凭证隔离的请求账本；批次创建遇到 HTTP/业务码 429 不自动重发，未知结果重复调用会被抑制，只有显式接受重复任务及扣费风险时使用 `force_retry=true`。
 
-上游业务成功码为 `200`；其他业务码转为 MCP 失败。结果数组 `data.arr` 纳入 `returned_count` 和规范化 `pagination`。公开 JSON 负载最多 64 KiB，长数据字符串保留前 4096 个字符并标记裁剪；`meta.output` / `next_action=refine_query` 表示应缩小字段或单页大小。
+计费 JSON 请求前读取账号类型并核对个人/企业版本；个人版文档枚举之外的字段会保留并标为权益未验证，由上游判断，未知账号类型也不会据此删除显式字段。搜索及批次默认保留原生查询；`exact_search=true` 才启用符合条件的精确比较改写。根域名及子域名查询建议使用 `domain.suffix="example.com"`。
+
+上游业务成功码为 `200`；其他业务码转为 MCP 失败。官方帮助中心没有独立错误码表：`code=400` 同时用于任务不存在、上传失败、请求失败等；真实个人账号请求 `fields=ip,whois` 时上游返回 `code=400`、`message=无"whois"字段权限`，官方未给出专用错误码，因此 MCP 保持 `validation_error` 并保留 `provider_message`，不按消息猜测权限类型。结果数组 `data.arr` 纳入 `returned_count` 和规范化 `pagination`。公开 JSON 负载最多 64 KiB，长数据字符串保留前 4096 个字符并标记裁剪；`meta.output` / `next_action=refine_query` 表示应缩小字段或单页大小。
 
 MCP 下载工具额外接受 `overwrite=false`：目标已存在时在请求前拒绝，显式传 `overwrite=true` 才允许原子替换。写入失败保留旧文件；JSON 状态/错误响应不落为 CSV。下文为上游 API 参考，本地控制参数以上述说明及 `tools/list` 为准。
 
@@ -63,6 +65,8 @@ base_protocol, status_code, os, company, number, icp_exception, country,
 province, city, is_web, isp, as_org, cert_sha256, ssl_certificate,
 component, asset_tag, updated_at, header, header_server, banner
 ```
+
+真实个人账号实测（2026-11-22）：默认字段搜索返回 8 条，`search` 保持原生 `domain.suffix="example.com"`，未发送 `assets_limit`；请求 `fields=ip,whois` 时 `whois` 被保留并产生 `field_entitlement_unverified` 警告，上游返回 `code=400`、`message=无"whois"字段权限`，MCP 归类为 `validation_error` 并保留 `provider_message`。
 
 ### 请求示例
 

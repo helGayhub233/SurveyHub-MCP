@@ -27,7 +27,9 @@
 
 - 同一凭证的全部 FOFA 工具（包含 `fofa_user_info`）共用账号级 `0.6 秒/次` 间隔（约 `1.67 次/秒`）。
 - `fofa_search_stats` 另外遵守端点级 `5 秒/次`；`fofa_host` 另外遵守端点级 `1 秒/次`。SQLite 在一个事务中协调账号和端点两个范围，顺序交替调用也不会绕过账号桶。
-- `fofa_search` 和 `fofa_search_next` 共用账号桶，默认字段统一为 `host,ip,port,domain,icp,icon_hash,cert`；下文参数表中的 `host,ip,port` 为上游默认值。
+- `fofa_search` 和 `fofa_search_next` 共用账号桶。每次计费请求先读取账号信息；省略 `fields` 时，基础关联字段为 `host,ip,port,domain,icp,cert`，确认商业版或企业版后自动包含 `icon_hash`。高级字段仍可显式请求；已确认权限不足时在计费搜索前拒绝，未知等级则保留显式字段并由上游验证。`meta.account_profile` 返回识别结果，`meta.fields` 返回实际列顺序。
+- 数值等级依据 FOFA 官方 [GoFOFA 客户端](https://github.com/FofaInfo/GoFOFA/blob/main/account.go)：`0` 注册、`11` 个人、`12` 专业、`13` 商业、`3/5` 企业。旧版、红队、教育和未知等级的字段权益不作推断；账号信息不代表额度一定充足。
+- 真实账号实测：`vip_level=2`（高级会员）不在已确认等级内，默认字段会移除 `icon_hash`；显式请求该字段时上游返回业务码 `[820001] 没有权限搜索icon_hash字段`，MCP 归类为 `permission_denied`。
 - `fofa_search` 和 `fofa_search_next` 会校验字段相关的 `size` 限制：返回 `body` 时最大 `500`，返回 `cert` 或 `banner` 时最大 `2000`。
 - 相同凭证在同机、同用户且共用状态目录的 MCP 进程间共享节流；`SURVEYHUB_STATE_DIR` 可指定状态目录。多机或其他直接调用上游的客户端不在此协调范围内。
 - 搜索、Host 和 Stats 均启用计费请求账本和安全重试；HTTP 200 中的 `error=true` 会转换为 MCP 业务失败，不进入成功缓存。
@@ -78,6 +80,8 @@ curl -X GET "https://fofa.info/api/v1/search/all?key={key}&qbase64={qbase64}&fie
 | `mode` | 查询模式 |
 | `query` | 原始查询语句 |
 | `results` | 结果数组，字段顺序与 `fields` 一致 |
+
+> 官方文档在 `/search/all` 与 `/search/next` 两处对 `consumed_fpoint`/`required_fpoints` 的注释措辞不一致（一处写作“应扣/实扣”互换）。MCP 原样透传上游字段，不按注释二次解释；核对扣费时以账户余额变化为准。
 
 ### 可选返回字段
 

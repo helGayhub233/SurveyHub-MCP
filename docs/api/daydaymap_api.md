@@ -2,6 +2,8 @@
 
 本地按相同凭证共享 `1 秒/次` 的 SQLite 防突发保护，限同机、同用户且共用状态目录的进程；该间隔不是上游官方速率声明。业务状态码和恢复指引由公共响应层统一转换，查询回显为 `meta.original_query` / `meta.executed_query`。`meta.output` / `next_action=refine_query` 表示本地裁剪，应先缩小字段或单页大小，避免翻页时跳过本页省略的记录。
 
+DayDayMap 没有已记录的账号信息查询接口，因此无法在搜索前确定会员等级或字段权益；MCP 在 `meta.account_profile` 标记 `preflight=unavailable`，保留显式字段并交由上游验证，错误码 2003/2004 分别反映权限/积分问题。
+
 # DayDayMap API 文档
 
 来源：`https://www.daydaymap.com/help/document`
@@ -133,6 +135,8 @@ curl -XPOST -k 'https://www.daydaymap.com/api/v1/raymap/search/all' \
 | 2004 | 积分不足，请充值后使用 |
 | 2005 | 最多只能查看前 1 万条数据 |
 | 2006 | 数据获取失败，请重试 |
+
+> 来源：DayDayMap 官方帮助文档「数据查询接口」<https://www.daydaymap.com/help/document?type=api-data>（2026-11-22 核对）。API 文档只定义 `/api/v1/raymap/search/all`，没有账号信息接口；搜索响应也不返回积分或余额字段，余额只能在个人中心查看。
 
 ### 本地 MCP 请求控制
 

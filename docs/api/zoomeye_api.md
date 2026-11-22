@@ -2,6 +2,8 @@
 
 本地 userinfo 与搜索端点按相同凭证共享 `1 秒/次` 的 SQLite 防突发保护，限同机、同用户且共用状态目录的进程；该间隔不是上游官方速率声明。业务成功码为 `60000`，其他业务码转换为 MCP 失败。`query` 与 `qbase64` 必须恰好提供一个，编码输入须为非空 UTF-8 查询的标准 Base64，解码后的查询回显为 `meta.executed_query`。`meta.output` / `next_action=refine_query` 表示本地裁剪，应先缩小字段或单页大小。
 
+计费搜索前读取账号套餐；确认 Professional 或更高套餐时，默认字段包含 `iconhash_md5`。已确认权限不足的显式高级字段在计费请求前拒绝，未知套餐的显式字段保留给上游验证。国内 Key 默认连接 `https://api.zoomeye.org`，国际 Key 可通过 `CN_ZOOMEYE_API_BASE_URL=https://api.zoomeye.ai` 选择国际端点；仅允许这两个官方地址，不自动跨地区转发 Key。国内 [官方 OpenAPI](https://www.zoomeye.org/openapi.json) 与 [官方代理指南](https://www.zoomeye.org/agent.md)均列出 `sub_type=all`。
+
 # ZoomEye API 文档
 
 来源：
@@ -19,7 +21,7 @@
 - 鉴权方式：HTTP Header 中携带 `API-KEY`
 - API Key 获取位置：登录 ZoomEye 后进入个人资料页
 - 查询语句编码：资产搜索接口使用 `qbase64`，即查询语句的 Base64 编码
-- 本地 MCP 环境变量：`ZOOMEYE_API_KEY`
+- 本地 MCP 环境变量：`CN_ZOOMEYE_API_KEY`；可选区域端点 `CN_ZOOMEYE_API_BASE_URL`
 
 ## 鉴权
 
@@ -39,10 +41,12 @@ curl -X POST "https://api.zoomeye.org/v2/userinfo" \
 | 接口名 | 方法 | 地址 | 说明 |
 | --- | --- | --- | --- |
 | 用户信息查询 | POST | `/v2/userinfo` | 获取用户信息、订阅信息和积分情况 |
-| v2 资产搜索 | POST | `/v2/search` | 付费账号资产查询源，支持 v4、v6 和 web 子类型 |
+| v2 资产搜索 | POST | `/v2/search` | 付费账号资产查询源，支持 v4、v6、web 和 all 子类型 |
 
 SurveyHub-MCP 将 ZoomEye 作为付费账号查询源，仅支持官方 v2 API。不调用
 `/resources-info`、`/host/search` 或 `/web/search`，也不对 `402 credits_insufficient` 执行旧版接口回退。
+
+HTTP 402（`credits_insufficient`）归类为 `insufficient_credits`。真实 Free 账号实测：`/v2/userinfo` 正常返回 `plan=Free`，`/v2/search` 返回 402，`details.billing.remaining=0`。用 `.org` 区域 Key 实测 `https://api.zoomeye.ai/v2/userinfo` 时，`API-KEY`、`Authorization: Bearer` 与裸 `Authorization` 均返回 401 `login_required`；`.ai` 的真实鉴权头仍需 `.ai` 区域账号确认。
 
 ## 用户信息查询
 
@@ -71,7 +75,7 @@ curl -X POST "https://api.zoomeye.org/v2/userinfo" \
     "phone": "+1234567890",
     "created_at": "2013-01-15T08:00:00Z",
     "subscription": {
-      "plan": "Premium",
+      "plan": "Professional",
       "end_date": "2024-01-20T00:00:00Z",
       "points": "30000",
       "zoomeye_points": "10000000"
@@ -92,7 +96,7 @@ curl -X POST "https://api.zoomeye.org/v2/userinfo" \
 | `phone` | string | 用户电话 |
 | `created_at` | string(date-time) | 用户创建时间 |
 | `subscription` | object | 订阅信息 |
-| `plan` | string | 订阅计划 |
+| `plan` | string | 订阅计划：`Registered`、`Personal`、`Professional`、`Business`、`Corporate` |
 | `end_date` | string(date-time) | 订阅结束时间 |
 | `points` | string | 普通积分 |
 | `zoomeye_points` | string | 权益积分 |
@@ -111,7 +115,7 @@ POST /v2/search
 | --- | --- | --- | --- | --- |
 | `qbase64` | string | 是 | 无 | Base64 编码后的查询语句 |
 | `fields` | string | 否 | `ip, port, domain, update_time` | 返回字段，多个字段用英文逗号分隔 |
-| `sub_type` | string | 否 | `v4` | 数据类型，支持 `v4`、`v6`、`web` |
+| `sub_type` | string | 否 | `all` | 数据类型，支持 `v4`、`v6`、`web`、`all` |
 | `page` | integer | 否 | `1` | 页码，按更新时间排序 |
 | `pagesize` | integer | 否 | `10` | 每页数量；当前 MCP schema 限制最大 `1000`（MCP 单次上限；上游文档上限为 10,000 条/页） |
 | `facets` | string | 否 | 无 | 聚合统计项，多个字段用英文逗号分隔 |
@@ -194,6 +198,7 @@ print(response.json())
 | `total` | integer | 命中资产总数 |
 | `query` | string | 原始查询语句 |
 | `data` | list | 资产结果列表 |
+| `billing` | object | 本次计费回执：`charged`（本次消耗）、`remaining`（剩余）、`plan`（套餐）；以实际返回为准 |
 
 ### 可选返回字段
 
@@ -377,11 +382,11 @@ MCP 输入参数：
 | `page` | integer | `1` | 页码 |
 | `pagesize` | integer | `10` | v2 每页数量；当前 schema 最大 `1000`（MCP 单次上限） |
 | `fields` | string | 无 | 逗号分隔的返回字段 |
-| `sub_type` | string | 无 | `v4`、`v6`、`web` |
+| `sub_type` | string | `all` | `v4`、`v6`、`web`、`all` |
 | `facets` | string | 无 | 逗号分隔的统计项 |
 | `ignore_cache` | boolean | 无 | 是否忽略缓存 |
 
-本地实现通过 `ZOOMEYE_API_KEY` 读取 API Key，并以如下请求头调用 ZoomEye：
+本地实现通过 `CN_ZOOMEYE_API_KEY` 读取 API Key，并以如下请求头调用 ZoomEye：
 
 ```http
 API-KEY: {ZOOMEYE_API_KEY}

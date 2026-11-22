@@ -2,12 +2,46 @@
 
 All notable changes to SurveyHub-MCP will be documented in this file.
 
-## [1.21.1] - 2026-10-16
+## [1.22.0] - 2026-11-22
+
+### Breaking
+
+- Serve only MCP `2026-07-28` over stdio. Every `initialize` request, including the 2024-11-05 through 2025-11-25 handshakes and a modern-version initialize, now returns JSON-RPC `-32022` with `data={"supported":["2026-07-28"],"requested":"<client version>"}`. Clients must use `server/discover` and per-request `_meta`; a connection rejected during `initialize` must be reconnected.
+- Remove `logging/setLevel` and connection-level log filtering. The `logging` capability is no longer advertised, `logging/setLevel` returns `-32601`, and logs are emitted only when a request opts in via `_meta["io.modelcontextprotocol/logLevel"]`.
+- Do not advertise change subscriptions. With a static in-process catalog, `tools.list_changed`, `prompts.list_changed`, and `resources.subscribe` are false; `subscriptions/listen` is not served.
+
+### Added
+
+- Add a modern-only protocol gate middleware. It rejects the legacy handshake and every request from a legacy-era connection with typed `-32022` data, and closes the `notifications/initialized` bypass.
+- Add `surveyhub_discover_domain` for bounded, account-aware first-page searches across configured sources. A single call allocates at most 100 requested records, preserves per-source status and query evidence, and merges records only when IP, domain, and port all match. Shared Hunter credentials require an explicit edition; source failures do not cancel other sources.
+- Inspect account information before metered JSON requests. FOFA and ZoomEye select default fields from confirmed account tiers, Hunter checks the account edition, and each response exposes an `account_profile`. Unknown entitlements retain explicitly requested fields for provider validation; DayDayMap reports that no account-info endpoint is documented.
+- Support ZoomEye `sub_type=all` and a regional `CN_ZOOMEYE_API_BASE_URL` restricted to the provider's `.org` and `.ai` hosts; never automatically forward credentials across regions.
+- Add repeatable offline domain-discovery and account-entitlement regressions under `scripts/`.
+
+### Changed
+
+- Declare `mcp-types>=2.3.0,<3` explicitly because the protocol gate imports it directly.
+- Preserve native Hunter queries by default; opt in to exact-match rewriting with `exact_search=true`. Use `domain.suffix=` for domain discovery and omit batch-only `assets_limit` from normal Hunter searches.
+- Keep advanced FOFA and ZoomEye fields available. Account-aware defaults include FOFA `icon_hash` for confirmed Business/Enterprise accounts and ZoomEye `iconhash_md5` for confirmed Professional-or-higher plans. Known insufficient tiers receive a permission error before a paid search; unknown tiers retain explicit requests.
+- Preserve Quake fields absent from the local reference and warn that their support is unverified, instead of silently removing them. Domain discovery uses Quake's provider-default time range because explicit time filters are documented as paid-only.
+- Validate tool arguments against the published JSON Schema before execution and declare the `jsonschema` dependency explicitly.
 
 ### Fixed
 
-- Fetch Quake `include`/`exclude` fields from the account-scoped filterable-fields endpoints (one-hour cache, built-in lists as fallback) so fields the account cannot filter on are dropped locally with a warning instead of failing the whole request with provider error `q2001`.
-- Recognize Quake string business codes such as `q2001` in provider error normalization: `q2001` maps to `validation_error` with the provider message preserved, and string codes are no longer written into `status_code`.
+- Classify FOFA `[-700]` and HTTP 401/403/429 responses, and recognize documented Quake symbolic business codes. A Quake rate-limit business response activates the local cooldown without replaying a paid request automatically.
+- Redact credential-bearing HTTPX URL parameters and provider error messages; remove the current API token from Quake account-info output.
+- Stop a metered search when account preflight fails, without reporting an empty asset result or sending the paid request.
+- Redact provider body-level rate-limit messages, download error payloads, and non-JSON text fallbacks, and classify the observed FOFA field-permission code `820001` as `permission_denied`.
+- Classify HTTP 402 (`credits_insufficient`) as `insufficient_credits`.
+- Label the domain-discovery window as requested-only, list sources that fall back to their provider-default range, and report unavailable or unknown account entitlements in `coverage_gaps`.
+
+### Verification
+
+- `unittest discover -s tests`: 94 tests pass.
+- `scripts/test_release_1_22.py`: 20 tests pass.
+- Modern `server/discover` reports `supportedVersions=["2026-07-28"]` and 33 tools; the four legacy versions receive `-32022`.
+- On 2026-11-21, unauthenticated or deliberately invalid-key requests reached FOFA, Quake, Hunter, ZoomEye `.org`, and DayDayMap official endpoints. ZoomEye `.ai` timed out during TLS connection from the test environment. Successful authenticated searches, account tiers, field access, and billing were not verified because no real credentials were supplied.
+- On 2026-11-22, configured FOFA, Quake, Hunter Enterprise, Hunter Personal, ZoomEye, and DayDayMap credentials reached the official endpoints. One bounded discovery call issued one first-page search per configured source. The FOFA account reported `vip_level=2` and received `[820001]` for `icon_hash`; Quake returned `q3015` for a malformed query. The Hunter Personal account returned an 8-record first page and preserved the native query; a `whois` field request was preserved locally and rejected by the provider with a field-permission message. The ZoomEye account reported `plan=Free`, and its search was rejected with HTTP 402 `credits_insufficient`, so a successful ZoomEye search and paid field access remain unverified; `.ai` rejected `API-KEY`, Bearer, and raw Authorization headers with 401. Per-request billing fields are documented for FOFA (`consumed_fpoint`/`required_fpoints`), Hunter (`consume_quota`/`rest_quota`), and ZoomEye (`billing`), but were not reconciled against account balances in this audit; Quake and DayDayMap expose balances only in account or personal-center views.
 
 ## [1.21.0] - 2026-10-15
 

@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from . import __version__
 from .common import SurveyHubMCPServer, canonical_env_name, platform_key
 from .daydaymap import register_daydaymap_tools
+from .domain_discovery import register_domain_discovery_tool
 from .fofa import register_fofa_tools
 from .hunter_enterprise import hunter_enterprise_key_source, register_hunter_enterprise_tools
 from .hunter_personal import hunter_personal_key_source, register_hunter_personal_tools
@@ -15,12 +16,13 @@ from .reference import register_reference_prompts, register_reference_resources
 from .zoomeye import register_zoomeye_tools
 
 SERVER_INSTRUCTIONS = (
-    "Cyberspace asset search: FOFA, 360 Quake, Hunter Personal/Enterprise, ZoomEye, DayDayMap. "
+    "Asset search: FOFA, Quake, Hunter, ZoomEye, DayDayMap. "
+    "For domains, prefer surveyhub_discover_domain. "
     "Use the connected server's tools/list as the current tool and schema catalog. "
     "Select the matching platform/account tool; keep Hunter editions distinct. "
     "Use returned_count/completeness/next_action and pagination's reusable cursors. "
     "next_action=refine_query and meta.output mean local clipping: narrow fields or page size "
-    "before continuing; repeat calls may consume quota. Full response field documentation: "
+    "before continuing; repeat calls may consume quota. Response schema: "
     "surveyhub://reference/response-schema."
 )
 
@@ -38,10 +40,12 @@ _MVP_TARGET_DISCOVERY_INSTRUCTIONS = (
     "MVP target discovery: Query every configured credential source in one batch when "
     "the client supports parallel calls. Unless the user requests another range, "
     "restrict discovery to assets updated in the last 1 year: FOFA keeps full=false; "
-    "Quake sets start_time to one year ago (UTC); Hunter sets start_time/end_time; "
+    "Quake sets start_time only for confirmed paid accounts; otherwise use its provider default "
+    "and report the unverified range. Hunter sets start_time/end_time; "
     "ZoomEye appends after=\"YYYY-MM-DD\"; DayDayMap appends time>\"YYYY-MM-DD\". "
     "Platform formulas: FOFA domain=, ip=, icp= (number), icon_hash=, cert=; Quake "
-    "domain:, ip:, icp:, favicon:, cert:, tls_sha256:, tls_SPKI:; Hunter domain=, ip=, "
+    "domain:, ip:, icp:, favicon:, cert:, tls_sha256:, tls_SPKI:; Hunter domain.suffix= "
+    "for a root domain and subdomains (domain= is a contains match), ip=, "
     "icp.name=, icp.number=, web.icon=, cert.sha-256=; ZoomEye domain=, ip=, cidr=, "
     "icp.name=, icp.number=, iconhash=, ssl.cert.fingerprint=; DayDayMap domain=, ip=, "
     "icp.name=, icp.number=, web.icon=, cert.md5=, cert.subject.cn=. Icon hash is "
@@ -194,6 +198,7 @@ def create_server() -> SurveyHubMCPServer:
         register_hunter_enterprise_tools(server)
     register_zoomeye_tools(server)
     register_daydaymap_tools(server)
+    register_domain_discovery_tool(server)
     register_reference_resources(server)
     register_reference_prompts(server)
     return server

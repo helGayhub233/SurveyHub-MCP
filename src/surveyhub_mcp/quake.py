@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import time
 from typing import Annotated, Any
 
 from mcp.server import MCPServer
@@ -43,7 +42,7 @@ QUAKE_FILTERABLE_FIELDS = (
 )
 QUAKE_FILTERABLE_FIELD_SET = frozenset(field.strip() for field in QUAKE_FILTERABLE_FIELDS.split(","))
 QUAKE_FILTER_FIELDS_DESCRIPTION = (
-    "Comma-separated official Quake service fields. Unsupported names are removed and returned as warnings. "
+    "Comma-separated Quake service fields. Names absent from the local reference are preserved and reported as unverified. "
     f"Supported values: {QUAKE_FILTERABLE_FIELDS}."
 )
 
@@ -66,7 +65,7 @@ QUAKE_HOST_FILTERABLE_FIELDS = (
 )
 QUAKE_HOST_FILTERABLE_FIELD_SET = frozenset(field.strip() for field in QUAKE_HOST_FILTERABLE_FIELDS.split(","))
 QUAKE_HOST_FILTER_FIELDS_DESCRIPTION = (
-    "Comma-separated official Quake host-data fields. Unsupported names are removed and returned as warnings. "
+    "Comma-separated Quake host-data fields. Names absent from the local reference are preserved and reported as unverified. "
     f"Supported values: {QUAKE_HOST_FILTERABLE_FIELDS}."
 )
 
@@ -111,106 +110,56 @@ def _put_csv(payload: dict[str, object], key: str, value: str | None) -> None:
         payload[key] = items
 
 
-_ACCEPTED_FIELDS_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
-_ACCEPTED_FIELDS_TTL_SECONDS = 3600.0
-
-
-def _extract_field_names(result: dict[str, Any]) -> frozenset[str] | None:
-    """Pull the accepted field names out of a filterable-fields payload."""
-    if not result.get("ok"):
-        return None
-    body = result.get("data")
-    data = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(data, list):
-        return None
-    names = {item for item in data if isinstance(item, str) and item}
-    return frozenset(names) or None
-
-
-async def _accepted_filterable_fields(kind: str, fallback: frozenset[str]) -> frozenset[str]:
-    """Return the fields the account may actually pass to include/exclude.
-
-    The built-in lists mirror the public documentation, but the service
-    enforces an account-scoped subset (the configured basic account currently
-    accepts 13 service fields and 6 host fields). Filtering against the stale
-    list sends rejected fields, and the provider then fails the whole request
-    with a string error code. Fetch the live list once per hour and fall back
-    to the built-in list when the lookup fails.
-    """
-    cached = _ACCEPTED_FIELDS_CACHE.get(kind)
-    now = time.monotonic()
-    if cached is not None and now - cached[0] < _ACCEPTED_FIELDS_TTL_SECONDS:
-        return cached[1]
-    if not _quake_key():
-        return fallback
-    result = await request_json(
-        platform="Quake",
-        method="GET",
-        url=f"{QUAKE_BASE_URL}/api/v3/filterable/field/{kind}",
-        rate_limiter=QUAKE_RATE_LIMITER,
-        headers=_headers(),
-        auth_hint="Authentication failed. Check QUAKE_KEY.",
-        forbidden_hint="Access forbidden. Your Quake account may not have sufficient permissions.",
-    )
-    fields = _extract_field_names(result)
-    if fields:
-        _ACCEPTED_FIELDS_CACHE[kind] = (now, fields)
-        return fields
-    return fallback
-
-
 def _filter_fields(
     value: str | None, *, parameter: str, accepted: frozenset[str], source: str
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Remove fields that the official Quake filterable-fields endpoint does not accept."""
+    """Preserve requested fields; the local reference can lag the provider."""
     requested = split_csv(value) or []
     kept = [field for field in requested if field in accepted]
     removed = [field for field in requested if field not in accepted]
     warning = None
     if removed:
         warning = {
-            "type": "unsupported_filter_fields",
-            "message": f"Removed unsupported Quake {parameter} fields before sending the request.",
+            "type": "unverified_filter_fields",
+            "message": f"Some Quake {parameter} fields are absent from the local reference and were preserved for provider validation.",
             "details": {
                 "parameter": parameter,
-                "removed_fields": removed,
-                "accepted_fields": kept,
+                "unverified_fields": removed,
+                "reference_fields": kept,
                 "official_source": source,
             },
         }
-    return (",".join(kept) or None), warning
+    return (",".join(requested) or None), warning
 
 
-async def _prepare_service_fields(include: str | None, exclude: str | None) -> tuple[str | None, str | None, list[dict[str, Any]]]:
-    accepted = await _accepted_filterable_fields("quake_service", QUAKE_FILTERABLE_FIELD_SET)
+def _prepare_service_fields(include: str | None, exclude: str | None) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     prepared_include, include_warning = _filter_fields(
         include,
         parameter="include",
-        accepted=accepted,
+        accepted=QUAKE_FILTERABLE_FIELD_SET,
         source="/api/v3/filterable/field/quake_service",
     )
     prepared_exclude, exclude_warning = _filter_fields(
         exclude,
         parameter="exclude",
-        accepted=accepted,
+        accepted=QUAKE_FILTERABLE_FIELD_SET,
         source="/api/v3/filterable/field/quake_service",
     )
     warnings = [warning for warning in (include_warning, exclude_warning) if warning]
     return prepared_include, prepared_exclude, warnings
 
 
-async def _prepare_host_fields(include: str | None, exclude: str | None) -> tuple[str | None, str | None, list[dict[str, Any]]]:
-    accepted = await _accepted_filterable_fields("quake_host", QUAKE_HOST_FILTERABLE_FIELD_SET)
+def _prepare_host_fields(include: str | None, exclude: str | None) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     prepared_include, include_warning = _filter_fields(
         include,
         parameter="include",
-        accepted=accepted,
+        accepted=QUAKE_HOST_FILTERABLE_FIELD_SET,
         source="/api/v3/filterable/field/quake_host",
     )
     prepared_exclude, exclude_warning = _filter_fields(
         exclude,
         parameter="exclude",
-        accepted=accepted,
+        accepted=QUAKE_HOST_FILTERABLE_FIELD_SET,
         source="/api/v3/filterable/field/quake_host",
     )
     warnings = [warning for warning in (include_warning, exclude_warning) if warning]
@@ -270,7 +219,7 @@ async def get_quake_user_info() -> dict[str, Any]:
     if not _quake_key():
         return _missing_key()
 
-    return await request_json(
+    result = await request_json(
         platform="Quake",
         method="GET",
         url=f"{QUAKE_BASE_URL}/api/v3/user/info",
@@ -279,6 +228,15 @@ async def get_quake_user_info() -> dict[str, Any]:
         auth_hint="Authentication failed. Check QUAKE_KEY.",
         forbidden_hint="Access forbidden. Your Quake account may not have sufficient permissions.",
     )
+    body = result.get("data")
+    if result.get("ok") and isinstance(body, dict) and isinstance(body.get("data"), dict) and "token" in body["data"]:
+        body = {**body, "data": {**body["data"], "token": "[REDACTED]"}}
+        result = {**result, "data": body}
+    if result.get("ok"):
+        from .account_profile import profile_from_info
+
+        result = enrich_payload(result, meta={"account_profile": profile_from_info("Quake", result)})
+    return result
 
 
 async def get_quake_filterable_fields() -> dict[str, Any]:
@@ -318,7 +276,7 @@ async def search_quake_service(
     if not _quake_key():
         return _missing_key()
 
-    include, exclude, warnings = await _prepare_service_fields(include, exclude)
+    include, exclude, warnings = _prepare_service_fields(include, exclude)
     payload = _service_payload(
         query=query,
         start=start,
@@ -376,7 +334,7 @@ async def scroll_quake_service(
     if not _quake_key():
         return _missing_key()
 
-    include, exclude, warnings = await _prepare_service_fields(include, exclude)
+    include, exclude, warnings = _prepare_service_fields(include, exclude)
     payload = _service_payload(
         query=query,
         size=size,
@@ -555,7 +513,7 @@ async def search_quake_host(
     if not _quake_key():
         return _missing_key()
 
-    include, exclude, warnings = await _prepare_host_fields(include, exclude)
+    include, exclude, warnings = _prepare_host_fields(include, exclude)
     payload = _host_payload(
         query=query,
         start=start,
@@ -609,7 +567,7 @@ async def scroll_quake_host(
     if not _quake_key():
         return _missing_key()
 
-    include, exclude, warnings = await _prepare_host_fields(include, exclude)
+    include, exclude, warnings = _prepare_host_fields(include, exclude)
     payload = _host_payload(
         query=query,
         size=size,

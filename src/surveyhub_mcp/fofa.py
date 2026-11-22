@@ -108,6 +108,7 @@ async def _request_fofa_search(
     params: dict[str, str | int | bool],
     query: str,
     full: bool,
+    auto_fields: bool = False,
     retry_mode: str = "safe_only",
     force_retry: bool = False,
 ) -> dict[str, Any]:
@@ -120,6 +121,7 @@ async def _request_fofa_search(
         params=params,
         retry_mode=retry_mode,
         metered_request=True,
+        auto_fields=auto_fields,
         force_retry=force_retry,
         auth_hint="Authentication failed. Check FOFA_KEY and FOFA_EMAIL if you use it.",
         forbidden_hint="Access forbidden. Your FOFA account may not have sufficient permissions.",
@@ -140,7 +142,7 @@ async def _request_fofa_search(
             "partial_data": None,
             "fields": split_csv(str(params.get("fields", ""))),
             "range_verified": False if full else None,
-            "execution": execution,
+            **({"execution": execution} if execution else {}),
         },
         warnings=([{
             "type": "full_range_unverified",
@@ -155,7 +157,7 @@ async def search_fofa(
     query: str,
     size: int = 100,
     page: int = 1,
-    fields: str = FOFA_CORRELATION_FIELDS,
+    fields: str | None = None,
     full: bool = False,
     r_type: str = "json",
     retry_mode: str = "safe_only",
@@ -164,7 +166,8 @@ async def search_fofa(
     """Call FOFA normal page-based search API."""
     if not _fofa_key():
         return _missing_key()
-    if error := _validate_search_size(fields=fields, size=size):
+    requested_fields = FOFA_CORRELATION_FIELDS if fields is None else fields
+    if error := _validate_search_size(fields=requested_fields, size=size):
         return error
 
     params = _add_fofa_auth(
@@ -172,7 +175,7 @@ async def search_fofa(
             "qbase64": encode_base64(query),
             "size": size,
             "page": page,
-            "fields": fields,
+            "fields": requested_fields,
             "full": full,
             "r_type": r_type,
         }
@@ -183,6 +186,7 @@ async def search_fofa(
         params=params,
         query=query,
         full=full,
+        auto_fields=fields is None,
         retry_mode=retry_mode,
         force_retry=force_retry,
     )
@@ -193,7 +197,7 @@ async def search_fofa_next(
     query: str,
     size: int = 100,
     next_id: str | None = None,
-    fields: str = FOFA_CORRELATION_FIELDS,
+    fields: str | None = None,
     full: bool = False,
     r_type: str = "json",
     retry_mode: str = "safe_only",
@@ -202,14 +206,15 @@ async def search_fofa_next(
     """Call FOFA continuous pagination API."""
     if not _fofa_key():
         return _missing_key()
-    if error := _validate_search_size(fields=fields, size=size):
+    requested_fields = FOFA_CORRELATION_FIELDS if fields is None else fields
+    if error := _validate_search_size(fields=requested_fields, size=size):
         return error
 
     params = _add_fofa_auth(
         {
             "qbase64": encode_base64(query),
             "size": size,
-            "fields": fields,
+            "fields": requested_fields,
             "full": full,
             "r_type": r_type,
         }
@@ -222,6 +227,7 @@ async def search_fofa_next(
         params=params,
         query=query,
         full=full,
+        auto_fields=fields is None,
         retry_mode=retry_mode,
         force_retry=force_retry,
     )
@@ -280,7 +286,7 @@ async def get_fofa_user_info() -> dict[str, Any]:
 
     params = _add_fofa_auth({})
 
-    return await request_json(
+    result = await request_json(
         platform="FOFA",
         method="GET",
         url=f"{FOFA_BASE_URL}/api/v1/info/my",
@@ -289,6 +295,11 @@ async def get_fofa_user_info() -> dict[str, Any]:
         auth_hint="Authentication failed. Check FOFA_KEY and FOFA_EMAIL if you use it.",
         forbidden_hint="Access forbidden. Your FOFA account may not have sufficient permissions.",
     )
+    if result.get("ok"):
+        from .account_profile import profile_from_info
+
+        result = enrich_payload(result, meta={"account_profile": profile_from_info("FOFA", result)})
+    return result
 
 
 def register_fofa_tools(server: MCPServer) -> None:
@@ -309,8 +320,10 @@ def register_fofa_tools(server: MCPServer) -> None:
             "read/write timeout; use "
             "force_retry only when duplicate quota use is acceptable. The MCP page size is "
             "capped at 1000; use fofa_search_next for additional pages. Correlation "
-            "searches default to returning domain, IP, ICP, icon hash, and certificate "
-            "pivots; full=false keeps the default one-year range. full=true is "
+            "searches inspect the account first and include icon_hash by default when "
+            "a Business or Enterprise entitlement is confirmed. Explicit fields remain available "
+            "for provider verification when the account tier is unknown. "
+            "full=false keeps the default one-year range. full=true is "
             "reported as unverified unless FOFA explicitly acknowledges its range."
         ),
         annotations=METERED_READ_ONLY_REMOTE_TOOL,
@@ -322,7 +335,7 @@ def register_fofa_tools(server: MCPServer) -> None:
         ],
         size: Annotated[int, Field(ge=1, le=1000, description="Results per page, capped at 1000 to keep MCP responses bounded.")] = 100,
         page: Annotated[int, Field(ge=1, description="Page number, starting from 1.")] = 1,
-        fields: Annotated[str, Field(description="Comma-separated return fields.")] = FOFA_CORRELATION_FIELDS,
+        fields: Annotated[str | None, Field(description="Comma-separated return fields; omit for account-aware defaults.")] = None,
         full: Annotated[bool, Field(description="Set true to search all data instead of one-year data.")] = False,
         r_type: Annotated[str, Field(description='Response type. Use "json" for JSON responses.')] = "json",
         retry_mode: Annotated[str, Field(pattern="^(never|safe_only|aggressive)$", description="Retry policy. safe_only retries only failures known to occur before sending the request; aggressive may duplicate quota use.")] = "safe_only",
@@ -357,7 +370,7 @@ def register_fofa_tools(server: MCPServer) -> None:
         query: Annotated[str, Field(description="FOFA query to encode as qbase64.")],
         size: Annotated[int, Field(ge=1, le=1000, description="Results per page, capped at 1000 to keep MCP responses bounded.")] = 100,
         next_id: Annotated[str | None, Field(description="Next page token returned by the previous response.")] = None,
-        fields: Annotated[str, Field(description="Comma-separated return fields.")] = FOFA_CORRELATION_FIELDS,
+        fields: Annotated[str | None, Field(description="Comma-separated return fields; omit for account-aware defaults.")] = None,
         full: Annotated[bool, Field(description="Set true to search all data instead of one-year data.")] = False,
         r_type: Annotated[str, Field(description='Response type. Use "json" for JSON responses.')] = "json",
         retry_mode: Annotated[str, Field(pattern="^(never|safe_only|aggressive)$", description="Retry policy. safe_only retries only failures known to occur before sending the request; aggressive may duplicate quota use.")] = "safe_only",

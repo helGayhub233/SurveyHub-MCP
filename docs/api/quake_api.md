@@ -2,6 +2,8 @@
 
 本地所有端点按相同凭证共享 `5 秒/次` 的 SQLite 节流，限同机、同用户且共用状态目录的进程。该间隔是本项目的本地保护值，不是上游官方速率声明：上游文档仅在「使用限制」中提示未收录接口的高频爬取可能导致封禁，并按 `q3005`（访问已被限速）反馈真实限速。上游 `code!=0` 会转换为 MCP 业务失败。`pagination` 规范化总量和 `pagination_id`；`total.relation=gte` 仅表示下界，不据此宣称完整，游标后续页的未知累计偏移不会被假设为 0。返回 `meta.output` 或 `next_action=refine_query` 时应缩小字段/页大小，避免直接翻页跳过本地省略的记录。
 
+计费 JSON 请求前先读取账号信息；`data.token` 在输出前脱敏。由于账号角色与具体字段权限的映射未获可靠确认，`meta.account_profile.state=unknown`，显式字段保持原样交由上游验证。`include`/`exclude` 不在本地参考清单的字段会保留并标记为未验证；可使用字段查询接口进一步核对。已知 `q3005`、`q3015` 等符号码按业务语义处理，未经有效 Key 的实网验证无法确认所有账户的实际响应格式。
+
 # Quake API 文档
 
 来源：`https://quake.360.net/quake/#/help?id=5e77423bcb9954d2f8a01656&title=%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E`

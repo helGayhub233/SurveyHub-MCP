@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -20,14 +21,15 @@ DAYDAYMAP_ERRORS = {
     2005: ("pagination_limit", "Narrow the query; only the first 10,000 results are accessible."),
     2006: ("provider_error", "Check provider status before retrying the request."),
 }
-QUAKE_STRING_ERRORS = {
-    # Observed live: {"code":"q2001","message":"筛选字段传参错误: [...],
-    # 请调用可筛选字段接口查看可筛选字段"} when include/exclude carry
-    # fields the account is not allowed to filter on.
-    "q2001": (
-        "validation_error",
-        "Correct include/exclude fields using the Quake filterable-fields reference.",
-    ),
+QUAKE_ERRORS = {
+    "q3004": ("validation_error", "Check the provider's verification requirements."),
+    "q3005": ("rate_limit", "Wait for the provider cooldown and complete any required verification."),
+    "q3007": ("insufficient_credits", "Check or replenish the account's credits before searching."),
+    "u3009": ("validation_error", "Supply the required request parameters."),
+    "u3010": ("validation_error", "Correct the request parameter types."),
+    "q3011": ("permission_denied", "Check the account's API permissions."),
+    "q3015": ("validation_error", "Correct the Quake query using the Quake syntax reference."),
+    "q3017": ("validation_error", "Use a supported Quake query field."),
 }
 
 
@@ -40,33 +42,15 @@ def integer_code(value: Any) -> int | None:
     return None
 
 
-def business_code(value: Any) -> int | str | None:
-    """Accept documented numeric codes plus provider string status codes.
-
-    Quake reports some business errors with string codes such as "q2001"
-    (rejected include/exclude fields). Treating those as a missing status
-    turned a clear provider error into invalid_response and dropped the real
-    error message.
-    """
-    if type(value) is int:
-        return value
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return None
-        if stripped.lstrip("-").isdigit():
-            return int(stripped)
-        return stripped
-    return None
-
-
 def provider_error(platform: str, body: Any) -> dict[str, Any] | None:
     """Recognize only documented provider error flags/codes, not arbitrary data."""
     if platform != "FOFA" and platform not in SUCCESS_CODES:
         return None
-    code = business_code(body.get("code")) if isinstance(body, dict) else None
+    raw_code = body.get("code") if isinstance(body, dict) else None
+    code = integer_code(raw_code)
+    quake_code = raw_code.lower() if platform == "Quake" and isinstance(raw_code, str) and re.fullmatch(r"[qu]\d+", raw_code.lower()) else None
     invalid = not isinstance(body, dict) or (
-        type(body.get("error")) is not bool if platform == "FOFA" else code is None
+        type(body.get("error")) is not bool if platform == "FOFA" else code is None and quake_code is None
     )
     if invalid:
         return {
@@ -76,31 +60,39 @@ def provider_error(platform: str, body: Any) -> dict[str, Any] | None:
     if platform == "FOFA":
         failed = body.get("error") is True
     else:
-        failed = platform in SUCCESS_CODES and code is not None and code != SUCCESS_CODES[platform]
+        failed = quake_code is not None or (code is not None and code != SUCCESS_CODES[platform])
     if not failed:
         return None
 
     message = str(body.get("errmsg") or body.get("message") or body.get("msg") or "Provider rejected the request.")
+    if platform == "FOFA" and code is None:
+        match = re.match(r"^\[(-?\d+)\]", message)
+        if match:
+            code = int(match.group(1))
     error_type, guidance = {
         400: ("validation_error", "Correct the query or parameters using the platform reference."),
         401: ("authentication_error", "Check the configured credential and account edition."),
         403: ("permission_denied", "Check the account's permissions and remaining quota."),
         429: ("rate_limit", "Wait for the provider cooldown before retrying."),
     }.get(code, ("provider_error", "Consult the platform API reference and correct the reported error before retrying."))
-    if platform == "DayDayMap":
+    if platform == "FOFA" and code == -700:
+        error_type, guidance = "authentication_error", "Check CN_FOFA_KEY and the configured FOFA account."
+    elif platform == "FOFA" and code == 820001:
+        error_type, guidance = "permission_denied", "The account cannot search this field; remove restricted fields or upgrade the FOFA plan."
+    elif platform == "DayDayMap":
         error_type, guidance = DAYDAYMAP_ERRORS.get(code, (error_type, guidance))
-    elif platform == "Quake" and isinstance(code, str):
-        error_type, guidance = QUAKE_STRING_ERRORS.get(code, (error_type, guidance))
+    elif platform == "Quake" and quake_code:
+        error_type, guidance = QUAKE_ERRORS.get(quake_code, (error_type, guidance))
     result: dict[str, Any] = {
         "type": error_type,
         "message": f"{platform}: {message} {guidance}",
         "details": {"provider_message": message, "guidance": guidance},
     }
-    if isinstance(code, int):
+    if code is not None:
         result["status_code"] = code
         result["details"]["provider_code"] = code
-    elif code is not None:
-        result["details"]["provider_code"] = code
+    elif quake_code:
+        result["details"]["provider_code"] = quake_code
     return result
 
 

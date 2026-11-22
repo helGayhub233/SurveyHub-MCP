@@ -10,7 +10,6 @@ dist/
 wheels/
 
 # Test / coverage / lint caches
-tests/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -44,6 +43,10 @@ Thumbs.db
 
 # Local tool state
 graphify-out/
+
+# Local-only development assets
+tests/
+scripts/
 
 # Local audit artifacts
 docs/audit-report.md

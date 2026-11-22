@@ -22,26 +22,26 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal, Union
+from urllib.parse import quote, quote_plus
 
 import httpx
+from jsonschema import Draft202012Validator
 from mcp.server import CacheHint, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
-    EmptyResult,
     LoggingMessageNotification,
     LoggingMessageNotificationParams,
-    SetLevelRequestParams,
     TextContent,
     ToolAnnotations,
 )
-from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from typing_extensions import TypeAliasType
 
 from .contracts import SUCCESS_CODES, integer_code, pagination_info, provider_error, record_container
 from .output_budget import DEFAULT_OUTPUT_POLICY, OutputPolicy, bounded_payload
+from .protocol import modern_only_middleware
 
 READ_ONLY_REMOTE_TOOL = ToolAnnotations(
     read_only_hint=True,
@@ -71,8 +71,83 @@ LOCAL_FILE_WRITE_TOOL = ToolAnnotations(
 )
 
 _LOGGER = logging.getLogger(__name__)
+_SENSITIVE_REQUEST_KEYS = frozenset({
+    "key", "api-key", "api_key", "apikey", "x-api-key", "x-quaketoken",
+    "authorization", "email", "password", "token", "access_token",
+})
+
+
+class _HTTPXCredentialFilter(logging.Filter):
+    """Remove query credentials before HTTPX records reach any log handler."""
+
+    @staticmethod
+    def _redact(value: Any) -> Any:
+        if not isinstance(value, (httpx.URL, str)):
+            return value
+        if not isinstance(value, httpx.URL) and not value.startswith(("http://", "https://")):
+            return value
+        try:
+            url = httpx.URL(value)
+            for name in set(url.params.keys()):
+                if name.lower() in _SENSITIVE_REQUEST_KEYS:
+                    url = url.copy_set_param(name, "[REDACTED]")
+            return url if isinstance(value, httpx.URL) else str(url)
+        except (TypeError, ValueError):
+            return value
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._redact(value) for value in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {name: self._redact(value) for name, value in record.args.items()}
+        return True
+
+
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(item, _HTTPXCredentialFilter) for item in _httpx_logger.filters):
+    _httpx_logger.addFilter(_HTTPXCredentialFilter())
+
+
+def _redact_request_credentials(message: str, request: httpx.Request | None) -> str:
+    """Keep provider diagnostics without echoing request authentication values."""
+    if request is None:
+        return message
+    secrets = [value for key, value in request.url.params.multi_items() if key.lower() in _SENSITIVE_REQUEST_KEYS]
+    secrets.extend(value for key, value in request.headers.items() if key.lower() in _SENSITIVE_REQUEST_KEYS)
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if len(secret) < 4:
+            continue
+        for encoded in {secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1]}:
+            message = message.replace(encoded, "[REDACTED]")
+    return message
+
+
+def _redact_structure(value: Any, request: httpx.Request | None) -> Any:
+    """Redact credential values from nested provider payloads."""
+    if isinstance(value, str):
+        return _redact_request_credentials(value, request)
+    if isinstance(value, dict):
+        return {key: _redact_structure(item, request) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_structure(item, request) for item in value]
+    return value
+
+
+def _response_request(response: httpx.Response) -> httpx.Request | None:
+    try:
+        return response.request
+    except RuntimeError:
+        return None
+
+
+def _error_request(error: httpx.RequestError) -> httpx.Request | None:
+    try:
+        return error.request
+    except RuntimeError:
+        return None
+
+
 _LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
-_LOG_LEVEL_STATE_KEY = "surveyhub.logging.level"
 _LOG_LEVEL_META_KEY = "io.modelcontextprotocol/logLevel"
 RESPONSE_SCHEMA_URI = "surveyhub://reference/response-schema"
 
@@ -114,26 +189,12 @@ async def _execution_context_middleware(context: Any, call_next: Any) -> Any:
         _CURRENT_MCP_EXECUTION.reset(token)
 
 
-def _connection_for(context: Any) -> Any | None:
-    """Return SDK connection state without exposing it in public tool schemas."""
-    return getattr(context.session, "_connection", None)
-
-
 def _log_level_enabled(context: Any, level: str) -> bool:
-    """Apply legacy connection-level or modern request-level log filtering."""
-    session = context.session
-    if session.protocol_version >= "2026-07-28":
-        # Request metadata is public; the SDK's private log-filter state is not.
-        configured = (context.meta or {}).get(_LOG_LEVEL_META_KEY)
-        if configured not in _LOG_LEVELS:
-            return False
-    else:
-        connection = _connection_for(context)
-        configured = connection.state.get(_LOG_LEVEL_STATE_KEY, "warning") if connection else "warning"
-    try:
-        return _LOG_LEVELS.index(level) >= _LOG_LEVELS.index(configured)
-    except ValueError:
-        return level in {"warning", "error", "critical", "alert", "emergency"}
+    """Apply request-level log filtering (2026-07-28 _meta opt-in only)."""
+    configured = (context.meta or {}).get(_LOG_LEVEL_META_KEY)
+    if configured not in _LOG_LEVELS:
+        return False
+    return _LOG_LEVELS.index(level) >= _LOG_LEVELS.index(configured)
 
 
 class ExecutionReporter:
@@ -354,6 +415,8 @@ def validated_payload(payload: dict[str, Any]) -> dict[str, Any]:
         state, reason = "partial", "provider_has_more_results"
     elif has_more is False and state != "partial" and meta.get("range_verified") is not False:
         state, reason = "complete", "provider_pagination_exhausted"
+    if meta.get("domain_discovery"):
+        state, reason = "partial", "bounded_multi_source_first_page"
     local_truncation = meta.get("output") is not None
     if local_truncation:
         state, reason = "partial", "local_output_budget"
@@ -377,6 +440,7 @@ def validated_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "completeness": state,
             "next_action": (
                 "stop" if failed else "refine_query" if local_truncation else
+                "stop" if meta.get("domain_discovery") else
                 "call_next_page" if truncated else "stop" if has_more is False else "unknown"
             ),
         }
@@ -434,43 +498,33 @@ def _tool_platform(name: str) -> str:
     return "SurveyHub"
 
 
+def _published_input_schema(name: str, schema: dict[str, Any]) -> dict[str, Any]:
+    input_schema = dict(schema)
+    input_schema["additionalProperties"] = False
+    pair = ("query", "qbase64") if name == "zoomeye_search" else (
+        ("query", "file_path") if name in {"hunter_personal_batch_create", "hunter_enterprise_batch_create"} else None
+    )
+    if pair:
+        first, second = pair
+        input_schema["oneOf"] = [
+            {"required": [first], "properties": {first: {"type": "string", "minLength": 1}, second: {"type": "null"}}},
+            {"required": [second], "properties": {second: {"type": "string", "minLength": 1}, first: {"type": "null"}}},
+        ]
+    return input_schema
+
+
 class SurveyHubMCPServer(MCPServer):
     """MCP server that advertises the unified Pydantic output contract."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs["cache_hints"] = {**DEFAULT_CACHE_HINTS, **(kwargs.get("cache_hints") or {})}
         kwargs.setdefault("website_url", "https://github.com/helGayhub233/SurveyHub-MCP")
+        # The catalog is static within a process: no change subscriptions are served.
+        kwargs.setdefault("subscriptions", False)
+        user_middleware = list(kwargs.pop("middleware", ()) or ())
+        kwargs["middleware"] = [modern_only_middleware, *user_middleware]
         super().__init__(*args, **kwargs)
         self.middleware.append(_execution_context_middleware)
-
-        _capabilities = type(self._lowlevel_server).get_capabilities
-
-        def get_capabilities(
-            server: Any,
-            notification_options: Any = None,
-            experimental_capabilities: Any = None,
-            extensions: Any = None,
-            *,
-            protocol_version: str | None = None,
-        ) -> Any:
-            """Drop deprecated capabilities that the SDK still derives from handlers.
-
-            SDK 2.3 advertises `logging` whenever a `logging/setLevel` handler is
-            registered, but that method is legacy-only (SEP-2577): the modern
-            `server/discover` result must not offer it. Overriding the single
-            capability builder keeps both eras correct without patching a
-            serialized discover payload.
-            """
-            capabilities = _capabilities(
-                server, notification_options, experimental_capabilities, extensions,
-                protocol_version=protocol_version,
-            )
-            if protocol_version in MODERN_PROTOCOL_VERSIONS:
-                return capabilities.model_copy(update={"logging": None})
-            return capabilities
-
-        # Instance attribute shadows the bound method on the low-level server.
-        self._lowlevel_server.get_capabilities = get_capabilities.__get__(self._lowlevel_server)
 
         @self.resource(
             RESPONSE_SCHEMA_URI,
@@ -481,21 +535,6 @@ class SurveyHubMCPServer(MCPServer):
         )
         def response_schema() -> str:
             return render_json(SurveyHubResponse.model_json_schema(mode="serialization"))
-
-        async def set_logging_level(context: Any, params: SetLevelRequestParams) -> EmptyResult:
-            connection = _connection_for(context)
-            if connection is not None:
-                connection.state[_LOG_LEVEL_STATE_KEY] = params.level
-            return EmptyResult()
-
-        # MCPServer has no high-level decorator for the legacy logging method.
-        # Modern discovery removes the deprecated capability; legacy peers
-        # retain their connection-level logging/setLevel support.
-        self._lowlevel_server.add_request_handler(
-            "logging/setLevel",
-            SetLevelRequestParams,
-            set_logging_level,
-        )
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Any = None
@@ -514,6 +553,21 @@ class SurveyHubMCPServer(MCPServer):
                 {"loc": [field], "type": "extra_forbidden", "message": "Extra inputs are not permitted"}
                 for field in extra
             ])
+        errors = []
+        for error in Draft202012Validator(_published_input_schema(name, schema)).iter_errors(arguments):
+            if error.validator == "required" and not error.path:
+                errors.extend(
+                    {"loc": [field], "type": "missing", "message": "Required input is missing"}
+                    for field in error.validator_value if field not in arguments
+                )
+            else:
+                errors.append({
+                    "loc": list(error.path),
+                    "type": str(error.validator or "validation_error"),
+                    "message": "Input does not satisfy the published tool schema",
+                })
+        if errors:
+            return self._validation_result(name, errors)
         try:
             return await super().call_tool(name, arguments, context)
         except MCPError:
@@ -553,17 +607,7 @@ class SurveyHubMCPServer(MCPServer):
         output_schema["description"] = f"Unified response envelope. Full field documentation: {RESPONSE_SCHEMA_URI}"
         result = []
         for tool in sorted(tools, key=lambda item: item.name):
-            input_schema = dict(tool.input_schema)
-            input_schema["additionalProperties"] = False
-            pair = ("query", "qbase64") if tool.name == "zoomeye_search" else (
-                ("query", "file_path") if tool.name in {"hunter_personal_batch_create", "hunter_enterprise_batch_create"} else None
-            )
-            if pair:
-                first, second = pair
-                input_schema["oneOf"] = [
-                    {"required": [first], "properties": {first: {"type": "string", "minLength": 1}, second: {"type": "null"}}},
-                    {"required": [second], "properties": {second: {"type": "string", "minLength": 1}, first: {"type": "null"}}},
-                ]
+            input_schema = _published_input_schema(tool.name, tool.input_schema)
             result.append(tool.model_copy(update={"input_schema": input_schema, "output_schema": output_schema}))
         return result
 
@@ -932,11 +976,10 @@ HUNTER_EXACT_SEARCH_EXCLUDED_FIELDS = {
 }
 
 
-def normalize_hunter_query(query: str, *, exact_search: bool = True) -> str:
-    """Convert Hunter contains comparisons to exact comparisons by default.
+def normalize_hunter_query(query: str, *, exact_search: bool = False) -> str:
+    """Optionally convert Hunter contains comparisons to exact comparisons.
 
-    Callers can explicitly set exact_search=False when Hunter's native
-    field="value" contains semantics are required.
+    Native provider syntax is preserved unless exact_search is explicitly true.
     """
     if not exact_search:
         return query
@@ -1129,6 +1172,10 @@ def response_payload(
         body = response.json()
         error = provider_error(platform, body)
         if error is not None:
+            request = _response_request(response)
+            error["message"] = _redact_request_credentials(error["message"], request)
+            if isinstance(error.get("details"), dict) and isinstance(error["details"].get("provider_message"), str):
+                error["details"]["provider_message"] = _redact_request_credentials(error["details"]["provider_message"], request)
             return validated_payload({"ok": False, "platform": platform, "error": error, "meta": {"attempts": attempts}})
         return validated_payload(
             {"ok": True, "platform": platform, "data": body, "meta": {"attempts": attempts}}
@@ -1137,7 +1184,12 @@ def response_payload(
         if not allow_text and (platform == "FOFA" or platform in SUCCESS_CODES):
             return error_payload(platform=platform, message="Provider returned invalid JSON; execution and quota use are unknown. Check provider status before replaying the request.", error_type="invalid_response")
         return validated_payload(
-            {"ok": True, "platform": platform, "text": response.text, "meta": {"attempts": attempts}}
+            {
+                "ok": True,
+                "platform": platform,
+                "text": _redact_request_credentials(response.text, _response_request(response)),
+                "meta": {"attempts": attempts},
+            }
         )
 
 
@@ -1297,17 +1349,20 @@ def format_http_error(
 ) -> dict[str, Any]:
     """Format HTTP status errors as MCP-friendly text."""
     status_code = error.response.status_code
-    message = f"{platform} API error (HTTP {status_code}): {error.response.text}\n\n"
+    response_text = _redact_request_credentials(error.response.text, _response_request(error.response))
+    message = f"{platform} API error (HTTP {status_code}): {response_text}\n\n"
 
     if status_code == 401:
         message += auth_hint
     elif status_code == 403:
         message += forbidden_hint
+    elif status_code == 402:
+        message += "Provider credits are insufficient; recharge or reduce the requested result count."
 
     return error_payload(
         platform=platform,
         message=message.strip(),
-        error_type="http_error",
+        error_type={401: "authentication_error", 403: "permission_denied", 402: "insufficient_credits", 429: "rate_limit"}.get(status_code, "http_error"),
         status_code=status_code,
     )
 
@@ -1571,7 +1626,7 @@ def _should_trip_circuit(error: httpx.HTTPStatusError) -> bool:
     return error.response.status_code in DEFAULT_CIRCUIT_BREAKER_POLICY.failure_statuses
 
 
-async def request_json(
+async def _request_json_impl(
     *,
     platform: str,
     method: str,
@@ -1747,7 +1802,10 @@ async def request_json(
                         return enrich_payload(
                             error_payload(
                                 platform=platform,
-                                message=str(body.get("message") or f"{platform} API rate limit exceeded."),
+                                message=_redact_request_credentials(
+                                    str(body.get("message") or f"{platform} API rate limit exceeded."),
+                                    _response_request(response),
+                                ),
                                 error_type="rate_limit",
                                 status_code=int(body_code),
                                 details={"provider_code": body_code, "retry_after_seconds": delay},
@@ -1769,6 +1827,10 @@ async def request_json(
                     platform=platform, response=response, attempts=attempt + 1,
                     allow_text=platform == "FOFA" and request_data.get("r_type", "json") != "json",
                 )
+                if provider_result.get("error", {}).get("type") == "rate_limit" and rate_limiter:
+                    delay = _retry_delay(response, attempt, http_policy=http_policy)
+                    await rate_limiter.defer(delay)
+                    provider_result["error"].setdefault("details", {})["retry_after_seconds"] = delay
                 provider_confirmed_success = provider_result["ok"]
                 provider_outcome_unknown = provider_result.get("error", {}).get("type") == "invalid_response"
                 await circuit_breaker.record_success()
@@ -2057,7 +2119,7 @@ async def request_json(
             return enrich_payload(
                 error_payload(
                     platform=platform,
-                    message=f"Error querying {platform}: {type(error).__name__}: {error}",
+                    message=f"Error querying {platform}: {type(error).__name__}: {_redact_request_credentials(str(error), _error_request(error))}",
                     error_type="request_error",
                 ),
                 meta={"attempts": attempt + 1, "execution": _execution_receipt(
@@ -2080,9 +2142,33 @@ async def request_json(
             )
             return error_payload(
                 platform=platform,
-                message=f"Error querying {platform}: {type(error).__name__}: {error}",
+                message=f"Unexpected {type(error).__name__} while querying {platform}.",
                 error_type="unexpected_error",
             )
+
+
+async def request_json(
+    *, platform: str, method: str, url: str, metered_request: bool = False,
+    auto_fields: bool = False, **kwargs: Any,
+) -> dict[str, Any]:
+    """Preflight supported providers, then issue the paid request."""
+    trusted_hosts = {
+        "FOFA": {"fofa.info"}, "Quake": {"quake.360.net"},
+        "Hunter Personal": {"hunter.qianxin.com"}, "Hunter Enterprise": {"hunter.qianxin.com"},
+        "ZoomEye": {"api.zoomeye.org", "api.zoomeye.ai"}, "DayDayMap": {"www.daydaymap.com"},
+    }
+    profile: dict[str, Any] = {}
+    warnings: list[dict[str, Any]] = []
+    if metered_request and httpx.URL(url).host in trusted_hosts.get(platform, set()):
+        from .account_profile import prepare_account_request
+
+        failure, profile, warnings = await prepare_account_request(platform, url, kwargs, auto_fields=auto_fields)
+        if failure is not None:
+            return enrich_payload(failure, meta={"account_profile": profile}, warnings=warnings)
+    result = await _request_json_impl(
+        platform=platform, method=method, url=url, metered_request=metered_request, **kwargs,
+    )
+    return enrich_payload(result, meta={"account_profile": profile} if profile else None, warnings=warnings)
 
 
 def _atomic_write_bytes(path: Path, content: bytes, *, overwrite: bool) -> None:
@@ -2187,12 +2273,15 @@ async def request_download(
                         if attempt + 1 < http_policy.max_attempts:
                             continue
                         await circuit_breaker.record_neutral()
+                        request = _response_request(response)
                         return error_payload(
                             platform=platform,
-                            message=str(body.get("message") or f"{platform} API rate limit exceeded."),
+                            message=_redact_request_credentials(
+                                str(body.get("message") or f"{platform} API rate limit exceeded."), request,
+                            ),
                             error_type="rate_limit",
                             status_code=int(body_code),
-                            details={"provider_response": body},
+                            details={"provider_response": _redact_structure(body, request)},
                         )
                     await circuit_breaker.record_success()
                     result = response_payload(platform=platform, response=response, attempts=attempt + 1)
@@ -2315,12 +2404,12 @@ async def request_download(
             await circuit_breaker.record_failure()
             return error_payload(
                 platform=platform,
-                message=f"Error downloading from {platform}: {type(error).__name__}: {error}",
+                message=f"Error downloading from {platform}: {type(error).__name__}: {_redact_request_credentials(str(error), _error_request(error))}",
                 error_type="request_error",
             )
         except Exception as error:
             return error_payload(
                 platform=platform,
-                message=f"Error downloading from {platform}: {type(error).__name__}: {error}",
+                message=f"Unexpected {type(error).__name__} while downloading from {platform}.",
                 error_type="unexpected_error",
             )
