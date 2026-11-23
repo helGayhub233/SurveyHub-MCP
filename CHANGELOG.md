@@ -2,6 +2,16 @@
 
 All notable changes to SurveyHub-MCP will be documented in this file.
 
+## [1.22.0.post2] - 2026-11-23
+
+### Added
+
+- Allow opt-in legacy `initialize` handshakes with `SURVEYHUB_ALLOW_LEGACY_INITIALIZE=1`. The default remains modern-only MCP `2026-07-28` over `server/discover`; when enabled, the SDK negotiates the client-requested legacy version and serves the same tool catalog and response contracts.
+
+### Verification
+
+- `unittest discover -s tests`: 95 tests pass.
+
 ## [1.22.0.post1] - 2026-11-22
 
 ### Changed
